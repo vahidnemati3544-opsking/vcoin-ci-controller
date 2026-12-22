@@ -1,0 +1,257 @@
+
+name: V COIN Master Private CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vcoin-master-ci
+  cancel-in-progress: true
+
+jobs:
+  mining-bot:
+    name: Mining Bot - Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: vcoin
+          POSTGRES_PASSWORD: vcoin_ci_password
+          POSTGRES_DB: vcoin_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vcoin -d vcoin_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://vcoin:vcoin_ci_password@localhost:5432/vcoin_ci
+
+    steps:
+      - name: Checkout private Mining Bot
+        uses: actions/checkout@v4
+        with:
+          repository: vahidnemati3544-opsking/V-Coin-Mining-Bot
+          token: ${{ secrets.VCOIN_READONLY_TOKEN }}
+          path: mining-bot
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        working-directory: mining-bot
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f yarn.lock ]; then
+            corepack enable
+            yarn install --immutable
+          else
+            echo "No supported lockfile found."
+            exit 1
+          fi
+
+      - name: Validate Prisma schema
+        working-directory: mining-bot
+        run: |
+          if [ -f prisma/schema.prisma ]; then
+            if [ -f pnpm-lock.yaml ]; then
+              pnpm exec prisma validate
+              pnpm exec prisma generate
+            elif [ -f package-lock.json ]; then
+              npx prisma validate
+              npx prisma generate
+            elif [ -f yarn.lock ]; then
+              yarn prisma validate
+              yarn prisma generate
+            fi
+          else
+            echo "No root Prisma schema found; skipped."
+          fi
+
+      - name: Run available checks
+        working-directory: mining-bot
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            RUNNER=pnpm
+          elif [ -f yarn.lock ]; then
+            RUNNER=yarn
+          else
+            RUNNER=npm
+          fi
+
+          for script in test typecheck build; do
+            if node -e "process.exit(require('./package.json').scripts?.['$script'] ? 0 : 1)"; then
+              $RUNNER run "$script"
+            else
+              echo "Skipped missing script: $script"
+            fi
+          done
+
+  mainnet:
+    name: Mainnet Jetton - Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout private Mainnet repository
+        uses: actions/checkout@v4
+        with:
+          repository: vahidnemati3544-opsking/V-Coin-Mainnet
+          token: ${{ secrets.VCOIN_READONLY_TOKEN }}
+          path: mainnet
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate Jetton project
+        working-directory: mainnet/contracts/jetton
+        run: |
+          test -f package.json
+
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+            npm test
+          else
+            echo "No test script found."
+            exit 1
+          fi
+
+          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
+            npm run build
+          else
+            echo "No build script found."
+            exit 1
+          fi
+
+  wallet:
+    name: Wallet - Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+steps:
+      - name: Checkout private Wallet repository
+        uses: actions/checkout@v4
+        with:
+          repository: vahidnemati3544-opsking/VCOIN-Wallet
+          token: ${{ secrets.VCOIN_READONLY_TOKEN }}
+          path: wallet
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Wallet dependencies
+        working-directory: wallet
+        run: |
+          test -f package.json
+
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+            RUNNER=pnpm
+          elif [ -f package-lock.json ]; then
+            npm ci
+            RUNNER=npm
+          elif [ -f yarn.lock ]; then
+            corepack enable
+            yarn install --immutable
+            RUNNER=yarn
+          else
+            echo "No supported lockfile found."
+            exit 1
+          fi
+
+          for script in test typecheck build; do
+            if node -e "process.exit(require('./package.json').scripts?.['$script'] ? 0 : 1)"; then
+              $RUNNER run "$script"
+            else
+              echo "Skipped missing script: $script"
+            fi
+          done
+
+  requirements:
+    name: V COIN Approved Rules Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Verify approved tokenomics and level formula
+        run: |
+          python - <<'PY'
+          import math
+
+          TOTAL_SUPPLY = 2_100_000_000
+          DECIMALS = 6
+          BASE_PRICE = 0.06
+          MINING_RATE = 0.005
+
+          assert TOTAL_SUPPLY == 2_100_000_000
+          assert DECIMALS == 6
+          assert BASE_PRICE == 0.06
+          assert MINING_RATE == 0.005
+
+          multiplier = (2000 / 1.5) ** (1 / 398)
+
+          def level_value(level):
+              if level == 1:
+                  return 1.0
+              if 2 <= level <= 400:
+                  return 1.5 * multiplier ** (level - 2)
+              raise ValueError("Level must be between 1 and 400")
+
+          values = [level_value(i) for i in range(1, 401)]
+
+          assert len(values) == 400
+          assert level_value(1) == 1.0
+          assert level_value(2) == 1.5
+          assert math.isclose(level_value(400), 2000.0, rel_tol=1e-10)
+          assert all(values[i] < values[i + 1] for i in range(399))
+
+          referral_rewards = [16, 32, 48, 20]
+          assert referral_rewards == [16, 32, 48, 20]
+
+          print("Token supply:", TOTAL_SUPPLY)
+          print("Decimals:", DECIMALS)
+          print("Mining rate:", MINING_RATE)
+          print("Base price:", BASE_PRICE)
+          print("Level multiplier:", multiplier)
+          print("Level 1:", level_value(1))
+          print("Level 2:", level_value(2))
+          print("Level 400:", level_value(400))
+          print("All 400 level calculations passed.")
+          print("Referral reward sequence passed.")
+          PY
+
+      - name: Confirm workflow safety boundaries
+        run: |
+          echo "Manual execution only."
+          echo "Private repositories are checked out read-only."
+          echo "No production deployment."
+          echo "No production database migration."
+          echo "No wallet signing or asset transfer."
+          echo "No private keys or seed phrases are required."

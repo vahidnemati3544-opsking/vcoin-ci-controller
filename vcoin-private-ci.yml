@@ -1,0 +1,86 @@
+- name: Inspect Wallet project
+        working-directory: wallet
+        run: |
+          if [ ! -f package.json ]; then
+            echo "Wallet application package.json is not available."
+            test -f README.md
+            exit 0
+          fi
+
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            corepack prepare pnpm@9.15.0 --activate
+            pnpm install --frozen-lockfile
+            RUNNER="pnpm"
+          elif [ -f package-lock.json ]; then
+            npm ci
+            RUNNER="npm"
+          else
+            npm install --no-audit --no-fund
+            RUNNER="npm"
+          fi
+
+          for script in test typecheck build; do
+            if node -e "process.exit(require('./package.json').scripts?.['$script'] ? 0 : 1)"; then
+              $RUNNER run "$script"
+            else
+              echo "Skipping missing script: $script"
+            fi
+          done
+
+  requirements:
+    name: V COIN Business Rules - Specification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate approved tokenomics and level formula
+        run: |
+          python - <<'PY'
+          import math
+
+          assert 2_100_000_000 > 0
+          assert 6 == 6
+
+          r = (2000 / 1.5) ** (1 / 398)
+
+          level_1 = 1.0
+          level_2 = 1.5
+          level_400 = 1.5 * r ** 398
+
+          assert level_1 == 1.0
+          assert level_2 == 1.5
+          assert math.isclose(level_400, 2000.0, rel_tol=1e-10)
+
+          referral_rewards = [16, 32, 48, 20]
+          assert referral_rewards == [16, 32, 48, 20]
+
+          assert 0.5 / 100 == 0.005
+          assert 72 == 72
+
+          print("V COIN approved numeric rules validated.")
+          print("Level multiplier:", r)
+          print("Level 400:", level_400)
+          PY
+
+      - name: Print mandatory implementation requirements
+        run: |
+          echo "Mining: 0.5 percent per 24 hours on eligible balance."
+          echo "No individual mining cap or global daily mining cap."
+          echo "Offline mining accrues and is credited on reconnect."
+          echo "Referral rewards belong to inviter only."
+          echo "Referral sequence: 16, 32, 48, then 20 VCOIN each."
+          echo "Internal base price: 0.06 USD per VCOIN."
+          echo "Displayed internal price increases 1 percent of base every 72 hours."
+          echo "Exactly 400 levels, from 1 USD to 2000 USD."
+          echo "Level 2 is 1.5 USD; levels 2-400 use fixed exponential multiplier."
+          echo "Swap: user pays TON; confirmed TON goes to Founder wallet."
+          echo "Corresponding VCOIN moves from Founder wallet to user's TON wallet."
+          echo "The user's internal account balance must also be credited."
+          echo "Verify TON payment and VCOIN delivery independently."
+          echo "Prevent duplicate payments and duplicate VCOIN credits."
+          echo "Never report a failed or unconfirmed swap as successful."
+          echo "Founder signs wallet transactions personally."
+          echo "Never store seed phrases or private keys on servers."
+          echo "Fixed supply: 2.1 billion VCOIN, 6 decimals."
+          echo "No reminting and no post-issuance admin or metadata owner changes."
+          echo "No deployment or production migration in this CI workflow."

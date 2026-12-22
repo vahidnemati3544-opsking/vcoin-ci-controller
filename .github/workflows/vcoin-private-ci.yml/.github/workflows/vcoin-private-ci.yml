@@ -151,7 +151,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
-steps:
+    steps:
       - name: Checkout private Wallet repository
         uses: actions/checkout@v4
         with:

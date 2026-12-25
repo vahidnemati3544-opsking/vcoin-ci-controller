@@ -1,0 +1,187 @@
+name: VCOIN Mainnet read-only hosted validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vcoin-mainnet-hosted-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate private VCOIN Mainnet test branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: vcoin_ci
+          POSTGRES_PASSWORD: vcoin_ci_test_password
+          POSTGRES_DB: vcoin_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vcoin_ci -d vcoin_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Verify private-repository read token is configured
+        env:
+          VCOIN_READONLY_TOKEN: ${{ secrets.VCOIN_READONLY_TOKEN }}
+        run: |
+          if [ -z "$VCOIN_READONLY_TOKEN" ]; then
+            echo "::error::Add the VCOIN_READONLY_TOKEN Actions secret to this repository before running validation."
+            exit 1
+          fi
+
+      - name: Check out V COIN Mainnet test branch (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: vahidnemati3544-opsking/V-Coin-Mainnet
+          ref: fix/founder-transfer-queryid-012
+          token: ${{ secrets.VCOIN_READONLY_TOKEN }}
+          path: mainnet
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Acton
+        run: |
+          curl -LsSf https://github.com/ton-blockchain/acton/releases/download/v1.2.1/acton-installer.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain and Tolk formatting
+        working-directory: mainnet
+        run: |
+          acton --version
+          acton fmt contracts/tolk --check
+
+      - name: Clean Tolk build, wrappers, and static checks
+        working-directory: mainnet
+        run: |
+          acton build --clear-cache --output-boc build/boc --output-abi build/abi --info
+          mkdir -p contracts/tolk/wrappers
+          acton wrapper VCoinMaster -o contracts/tolk/wrappers/VCoinMaster.gen.tolk
+          acton wrapper VCoinJettonWallet -o contracts/tolk/wrappers/VCoinJettonWallet.gen.tolk
+          acton check
+
+      - name: Run Tolk simulator tests and gas profiling
+        working-directory: mainnet
+        run: |
+          mkdir -p build
+          acton test contracts/tolk/tests \
+            --snapshot build/fee-snapshot.json \
+            --save-test-trace build/traces \
+            --gas-profile build/storage-gas-profile.collapsed \
+            --gas-profile-format collapsed \
+            --gas-profile-include-tests
+
+      - name: Install pinned TON SDK and PostgreSQL client dependencies
+        working-directory: mainnet
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          npm install --prefix contracts/tolk --no-save --package-lock=false --ignore-scripts @ton/core@0.63.1 @ton/ton@16.3.0 pg@8.16.3
+
+      - name: Start isolated TLS PostgreSQL and verify certificate validation
+        working-directory: mainnet
+        run: |
+          set -euo pipefail
+          tls_dir="$(mktemp -d)"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.crt" -days 2 -subj "/CN=VCOIN-CI-TEST-CA"
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr" -subj "/CN=localhost"
+          cat > "$tls_dir/server.ext" <<'EOF'
+          subjectAltName=DNS:localhost
+          extendedKeyUsage=serverAuth
+          keyUsage=digitalSignature,keyEncipherment
+          basicConstraints=CA:FALSE
+          EOF
+          openssl x509 -req -in "$tls_dir/server.csr" -CA "$tls_dir/ca.crt" -CAkey "$tls_dir/ca.key" -CAcreateserial -out "$tls_dir/server.crt" -days 2 -sha256 -extfile "$tls_dir/server.ext"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tls_dir/bad-ca.key" -out "$tls_dir/bad-ca.crt" -days 2 -subj "/CN=VCOIN-CI-UNTRUSTED-CA"
+          docker run -d --name vcoin-tls-postgres -p 5433:5432 \
+            -e POSTGRES_USER=vcoin_ci -e POSTGRES_PASSWORD=vcoin_ci_test_password -e POSTGRES_DB=vcoin_ci \
+            -v "$tls_dir:/vcoin-tls:ro" postgres:16 \
+            bash -c 'set -e; install -d -o postgres -g postgres -m 700 /tmp/vcoin-tls; cp /vcoin-tls/server.crt /tmp/vcoin-tls/server.crt; cp /vcoin-tls/server.key /tmp/vcoin-tls/server.key; chown postgres:postgres /tmp/vcoin-tls/server.crt /tmp/vcoin-tls/server.key; chmod 644 /tmp/vcoin-tls/server.crt; chmod 600 /tmp/vcoin-tls/server.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/vcoin-tls/server.crt -c ssl_key_file=/tmp/vcoin-tls/server.key'
+          ready=false
+          for attempt in $(seq 1 30); do
+            if pg_isready -h localhost -p 5433 -U vcoin_ci -d vcoin_ci; then ready=true; break; fi
+            sleep 2
+          done
+          if [ "$ready" != true ]; then docker logs vcoin-tls-postgres; exit 1; fi
+          PGPASSWORD=vcoin_ci_test_password psql "host=localhost port=5433 user=vcoin_ci dbname=vcoin_ci sslmode=verify-full sslrootcert=$tls_dir/ca.crt" -v ON_ERROR_STOP=1 -c "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+          {
+            echo "VCOIN_TLS_TEST_DATABASE_URL=postgres://vcoin_ci:vcoin_ci_test_password@localhost:5433/vcoin_ci"
+            echo "VCOIN_TLS_TEST_CA_PEM<<VCOIN_CA_EOF"
+            cat "$tls_dir/ca.crt"
+            echo "VCOIN_CA_EOF"
+            echo "VCOIN_TLS_TEST_BAD_CA_PEM<<VCOIN_BAD_CA_EOF"
+            cat "$tls_dir/bad-ca.crt"
+            echo "VCOIN_BAD_CA_EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Apply database migrations and race-test PostgreSQL stores
+        working-directory: mainnet
+        env:
+          TEST_DATABASE_URL: postgres://vcoin_ci:vcoin_ci_test_password@localhost:5433/vcoin_ci
+        run: |
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/001_founder_auth_challenges.sql
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_founder_session_revocations_and_rate_limits.sql
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/003_founder_transfer_query_id_reservations.sql
+          node --test contracts/tolk/scripts/founder-challenge-store.pg.test.mjs contracts/tolk/scripts/founder-security-store.pg.test.mjs contracts/tolk/scripts/founder-auth-server.test.mjs contracts/tolk/scripts/production-postgres-tls.test.mjs
+
+      - name: Test read-only Founder security schema guard
+        working-directory: mainnet
+        env:
+          TEST_DATABASE_URL: postgres://vcoin_ci:vcoin_ci_test_password@localhost:5433/vcoin_ci
+        run: node --test contracts/tolk/scripts/founder-security-schema.test.mjs contracts/tolk/scripts/founder-security-schema.pg.test.mjs
+
+      - name: Run TEP-74, TON Connect, Founder auth, and transfer-preview tests
+        working-directory: mainnet
+        run: |
+          node contracts/tolk/scripts/verify-tep74-sdk-interop.mjs
+          node --test contracts/tolk/scripts/verify-founder-ton-proof.test.mjs
+          node --test contracts/tolk/scripts/verify-founder-sign-data.test.mjs
+          node --test contracts/tolk/scripts/founder-session.test.mjs contracts/tolk/scripts/founder-auth-server.test.mjs
+          node --test contracts/tolk/scripts/generate-tonconnect-manifest.test.mjs
+          node --test contracts/tolk/scripts/tonconnect-transaction-builder.test.mjs
+          node --test contracts/tolk/scripts/jetton-transfer-preview.test.mjs
+          node --test contracts/tolk/scripts/independent-boc-reader.test.mjs
+          node --test public/app.test.mjs
+          node contracts/tolk/scripts/verify-ton-sdk-getters.mjs
+
+      - name: Run offline Mainnet indexer and ConfigParam fixture tests
+        working-directory: mainnet
+        run: |
+          node --test contracts/tolk/scripts/verify-live-indexer.test.mjs
+          node --test contracts/tolk/scripts/verify-pinned-mainnet-snapshot.test.mjs
+          node contracts/tolk/scripts/verify-live-indexer.mjs --self-test
+          node --test contracts/tolk/scripts/verify-mainnet-config.test.mjs
+
+      - name: Audit fee traces and derive deployment addresses (no deployment)
+        working-directory: mainnet
+        run: |
+          node contracts/tolk/scripts/audit-fee-traces.mjs build/fee-snapshot.json build/traces
+          VCOIN_FOUNDER_ADDRESS="$(cat contracts/config/founder-mainnet-address.txt)" node contracts/tolk/scripts/compute-deployment-addresses.mjs
+
+      - name: Upload read-only validation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vcoin-mainnet-validation-${{ github.run_id }}
+          path: |
+            mainnet/build/fee-snapshot.json
+            mainnet/build/traces/
+            mainnet/build/storage-gas-profile.collapsed
+            mainnet/build/abi/
+            mainnet/build/boc/
+            mainnet/build/deployment-addresses.json
+          if-no-files-found: ignore
+          retention-days: 14
